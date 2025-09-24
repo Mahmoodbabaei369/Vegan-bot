@@ -1,0 +1,2006 @@
+// ======================
+// app.js (اصلاح شده)
+// ======================
+
+require('dotenv').config();
+const bot = require('./bot');
+const { connectDB } = require('./src/config/database');
+const cron = require('node-cron');
+const User = require('./src/models/User');
+
+// اتصال به دیتابیس
+connectDB();
+
+// تسک‌های دوره‌ای
+// آپدیت وضعیت آنلاین کاربران هر 5 دقیقه
+cron.schedule('*/5 * * * *', async () => {
+  try {
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+    await User.updateMany(
+      { lastSeen: { $lt: fiveMinutesAgo }, isOnline: true },
+      { isOnline: false }
+    );
+    console.log('🔄 وضعیت آنلاین کاربران بروزرسانی شد');
+  } catch (error) {
+    console.error('خطا در بروزرسانی وضعیت:', error);
+  }
+});
+
+// راه‌اندازی ربات
+bot.launch().then(() => {
+  console.log('🤖 ربات فارسی راه‌اندازی شد');
+  console.log('📡 روش: Polling');
+}).catch((error) => {
+  console.error('❌ خطا در راه‌اندازی ربات:', error);
+});
+
+// مدیریت graceful shutdown
+process.once('SIGINT', () => {
+  console.log('🛑 shutting down...');
+  bot.stop('SIGINT');
+});
+
+process.once('SIGTERM', () => {
+  console.log('🛑 shutting down...');
+  bot.stop('SIGTERM');
+});
+
+// ======================
+// src/handlers/subscriptionHandler.js (اصلاح شده)
+// ======================
+
+const { Markup } = require('telegraf');
+const User = require('../models/User');
+const Channel = require('../models/Channel');
+const { mainMenuKeyboard } = require('../utils/keyboards');
+
+module.exports = (bot) => {
+  // بررسی عضویت
+  bot.action('check_subscription', async (ctx) => {
+    try {
+      const userId = ctx.from.id;
+      const channels = await Channel.find({ required: true });
+      
+      if (channels.length === 0) {
+        await User.findOneAndUpdate(
+          { userId: userId },
+          { isSubscribed: true }
+        );
+        await ctx.editMessageText('✅ عضویت شما تایید شد!');
+        ctx.reply('🎉 اکنون می‌توانید از تمام امکانات ربات استفاده کنید:', mainMenuKeyboard());
+        return;
+      }
+      
+      let allSubscribed = true;
+      const checkResults = [];
+      
+      for (const channel of channels) {
+        try {
+          const member = await ctx.telegram.getChatMember(channel.username, userId);
+          const isSubscribed = member.status !== 'left' && member.status !== 'kicked';
+          checkResults.push({ channel: channel.name, subscribed: isSubscribed });
+          
+          if (!isSubscribed) allSubscribed = false;
+        } catch (error) {
+          console.error(`Error checking channel ${channel.username}:`, error);
+          allSubscribed = false;
+        }
+      }
+      
+      if (allSubscribed) {
+        await User.findOneAndUpdate(
+          { userId: userId },
+          { isSubscribed: true }
+        );
+        
+        await ctx.editMessageText('✅ عضویت شما تایید شد!');
+        ctx.reply('🎉 اکنون می‌توانید از تمام امکانات ربات استفاده کنید:', mainMenuKeyboard());
+      } else {
+        let message = '❌ هنوز در برخی کانال‌ها عضو نشده‌اید:\n\n';
+        checkResults.forEach(result => {
+          message += `${result.channel}: ${result.subscribed ? '✅' : '❌'}\n`;
+        });
+        
+        const channels = await Channel.find({ required: true });
+        const buttons = channels.map(channel => 
+          [Markup.button.url(`کانال ${channel.name}`, `https://t.me/${channel.username.replace('@', '')}`)]
+        );
+        
+        buttons.push([Markup.button.callback('✅ بررسی مجدد عضویت', 'check_subscription')]);
+        
+        await ctx.editMessageText(message + '\nلطفا در کانال‌ها عضو شوید و دوباره بررسی کنید.', 
+          Markup.inlineKeyboard(buttons));
+      }
+    } catch (error) {
+      console.error('Error in subscription check:', error);
+      ctx.answerCbQuery('⚠️ خطایی در بررسی عضویت رخ داد.');
+    }
+  });
+};
+
+// ======================
+// src/handlers/anonymousChatHandler.js (اصلاح شده)
+// ======================
+
+const { Markup } = require('telegraf');
+const User = require('../models/User');
+const Chat = require('../models/Chat');
+const { anonymousMenuKeyboard, mainMenuKeyboard } = require('../utils/keyboards');
+
+// وضعیت چت‌های فعال
+const activeChats = new Map();
+const searchQueue = new Map(); // صف انتظار جستجو
+
+module.exports = (bot) => {
+  // منوی چت ناشناس
+  bot.hears('🔗 به یک ناشناس وصلم کن', (ctx) => {
+    ctx.reply('نوع جستجو را انتخاب کنید:', anonymousMenuKeyboard());
+  });
+
+  // بازگشت به منوی چت ناشناس
+  bot.hears('🔙 بازگشت به چت ناشناس', (ctx) => {
+    ctx.reply('نوع جستجو را انتخاب کنید:', anonymousMenuKeyboard());
+  });
+  
+  // جستجوی شانسی
+  bot.hears('🎲 جستجوی شانسی', async (ctx) => {
+    await handleSearch(ctx, {});
+  });
+
+  // جستجوی دختر
+  bot.hears('👩 جستجوی دختر', async (ctx) => {
+    await handleSearch(ctx, { gender: 'female' });
+  });
+
+  // جستجوی پسر
+  bot.hears('👨 جستجوی پسر', async (ctx) => {
+    await handleSearch(ctx, { gender: 'male' });
+  });
+
+  // لغو جستجو
+  bot.hears('❌ لغو جستجو', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    if (searchQueue.has(userId)) {
+      searchQueue.delete(userId);
+      ctx.reply('❌ جستجو لغو شد.', mainMenuKeyboard());
+    } else {
+      ctx.reply('⚠️ جستجوی فعالی یافت نشد.');
+    }
+  });
+  
+  // نمایش پروفایل در حین چت
+  bot.hears('👤 نمایش پروفایل کاربر', async (ctx) => {
+    const userId = ctx.from.id;
+    const partnerId = activeChats.get(userId);
+    
+    if (!partnerId) {
+      return ctx.reply('⚠️ چت فعالی پیدا نشد.');
+    }
+    
+    try {
+      const partner = await User.findOne({ userId: partnerId });
+      if (partner) {
+        let profileText = `👤 پروفایل کاربر:\n\n`;
+        profileText += `نام: ${partner.firstName || 'نامشخص'}\n`;
+        profileText += `جنسیت: ${partner.gender === 'male' ? 'مرد' : partner.gender === 'female' ? 'زن' : 'نامشخص'}\n`;
+        profileText += `سن: ${partner.age || 'نامشخص'}\n`;
+        profileText += `استان: ${partner.province || 'نامشخص'}\n`;
+        profileText += `شهر: ${partner.city || 'نامشخص'}\n`;
+        
+        if (partner.photo) {
+          await ctx.replyWithPhoto(partner.photo, { caption: profileText });
+        } else {
+          await ctx.reply(profileText);
+        }
+      }
+    } catch (error) {
+      console.error('Error showing profile:', error);
+      ctx.reply('⚠️ خطایی در نمایش پروفایل رخ داد.');
+    }
+  });
+  
+  // قطع اتصال
+  bot.hears('❌ قطع اتصال', async (ctx) => {
+    const userId = ctx.from.id;
+    const partnerId = activeChats.get(userId);
+    
+    if (!partnerId) {
+      return ctx.reply('⚠️ چت فعالی پیدا نشد.');
+    }
+    
+    ctx.reply('آیا مطمئنید می‌خواهید چت را قطع کنید؟', 
+      Markup.keyboard([
+        ['🔙 ادامه چت', '⏹️ اتمام چت']
+      ]).resize()
+    );
+  });
+  
+  // اتمام چت
+  bot.hears('⏹️ اتمام چت', async (ctx) => {
+    await endChat(ctx);
+  });
+  
+  // ادامه چت
+  bot.hears('🔙 ادامه چت', (ctx) => {
+    const userId = ctx.from.id;
+    const partnerId = activeChats.get(userId);
+    
+    if (partnerId) {
+      ctx.reply('✅ چت ادامه پیدا می‌کند...', 
+        Markup.keyboard([
+          ['👤 نمایش پروفایل کاربر', '❌ قطع اتصال']
+        ]).resize()
+      );
+    } else {
+      ctx.reply('⚠️ چت فعالی یافت نشد.', mainMenuKeyboard());
+    }
+  });
+
+  // هندلر پیام‌های عکس در حالت چت
+  bot.on('photo', async (ctx) => {
+    const userId = ctx.from.id;
+    const partnerId = activeChats.get(userId);
+    
+    if (partnerId) {
+      try {
+        const photo = ctx.message.photo[ctx.message.photo.length - 1];
+        const caption = ctx.message.caption || '';
+        
+        await bot.telegram.sendPhoto(partnerId, photo.file_id, {
+          caption: `📸 کاربر${caption ? ': ' + caption : ' عکسی ارسال کرد'}`
+        });
+        
+        // ذخیره در دیتابیس
+        await Chat.findOneAndUpdate(
+          { 
+            $or: [
+              { user1: userId, user2: partnerId, status: 'active' },
+              { user1: partnerId, user2: userId, status: 'active' }
+            ]
+          },
+          { 
+            $push: {
+              messages: {
+                from: userId,
+                type: 'photo',
+                text: caption,
+                timestamp: new Date()
+              }
+            }
+          }
+        );
+      } catch (error) {
+        console.error('Error sending photo:', error);
+        ctx.reply('⚠️ خطایی در ارسال عکس رخ داد.');
+      }
+    }
+  });
+
+  // هندلر پیام‌های ویس در حالت چت
+  bot.on('voice', async (ctx) => {
+    const userId = ctx.from.id;
+    const partnerId = activeChats.get(userId);
+    
+    if (partnerId) {
+      try {
+        await bot.telegram.sendVoice(partnerId, ctx.message.voice.file_id, {
+          caption: '🎤 کاربر پیام صوتی ارسال کرد'
+        });
+      } catch (error) {
+        console.error('Error sending voice:', error);
+        ctx.reply('⚠️ خطایی در ارسال پیام صوتی رخ داد.');
+      }
+    }
+  });
+  
+  // هندلر پیام‌های معمولی در حالت چت
+  bot.on('text', async (ctx) => {
+    const userId = ctx.from.id;
+    const partnerId = activeChats.get(userId);
+    const text = ctx.message.text;
+    
+    // چک کردن دستورات خاص
+    const specialCommands = [
+      '❌ قطع اتصال', '👤 نمایش پروفایل کاربر', '🔙 ادامه چت', 
+      '⏹️ اتمام چت', '❌ لغو جستجو', '🎲 جستجوی شانسی',
+      '👩 جستجوی دختر', '👨 جستجوی پسر'
+    ];
+    
+    if (partnerId && !specialCommands.includes(text)) {
+      try {
+        // ارسال پیام به پارتنر
+        await bot.telegram.sendMessage(partnerId, `💬 کاربر: ${text}`);
+        
+        // ذخیره پیام در دیتابیس
+        await Chat.findOneAndUpdate(
+          { 
+            $or: [
+              { user1: userId, user2: partnerId, status: 'active' },
+              { user1: partnerId, user2: userId, status: 'active' }
+            ]
+          },
+          { 
+            $push: {
+              messages: {
+                from: userId,
+                type: 'text',
+                text: text,
+                timestamp: new Date()
+              }
+            }
+          }
+        );
+      } catch (error) {
+        console.error('Error sending message:', error);
+        ctx.reply('⚠️ خطایی در ارسال پیام رخ داد.');
+      }
+    }
+  });
+};
+
+// تابع جستجو
+async function handleSearch(ctx, filters) {
+  const userId = ctx.from.id;
+  
+  try {
+    // بررسی آنلاین بودن کاربر
+    const user = await User.findOne({ userId: userId, isOnline: true });
+    if (!user) {
+      return ctx.reply('⚠️ لطفا ابتدا آنلاین شوید.');
+    }
+    
+    if (user.isChatting) {
+      return ctx.reply('⚠️ شما در حال حاضر در چت هستید.');
+    }
+
+    if (searchQueue.has(userId)) {
+      return ctx.reply('⚠️ شما در حال حاضر در صف جستجو هستید.');
+    }
+    
+    // اضافه کردن به صف جستجو
+    searchQueue.set(userId, { filters, timestamp: Date.now() });
+    
+    ctx.reply('🔍 در حال جستجوی کاربر آنلاین...\n\n⏳ لطفا منتظر بمانید...', 
+      Markup.keyboard([
+        ['❌ لغو جستجو']
+      ]).resize()
+    );
+    
+    // جستجوی پارتنر
+    const partner = await findPartner(userId, filters);
+    
+    if (partner && searchQueue.has(userId)) {
+      // حذف از صف جستجو
+      searchQueue.delete(userId);
+      searchQueue.delete(partner.userId);
+      
+      // شروع چت
+      await startChat(ctx, userId, partner.userId);
+    } else if (searchQueue.has(userId)) {
+      // تلاش مجدد پس از 3 ثانیه
+      setTimeout(async () => {
+        if (searchQueue.has(userId)) {
+          const newPartner = await findPartner(userId, filters);
+          if (newPartner) {
+            searchQueue.delete(userId);
+            searchQueue.delete(newPartner.userId);
+            await startChat(ctx, userId, newPartner.userId);
+          } else {
+            searchQueue.delete(userId);
+            ctx.reply('⚠️ کاربر آنلاینی یافت نشد. لطفا بعداً تلاش کنید.', mainMenuKeyboard());
+          }
+        }
+      }, 3000);
+    }
+  } catch (error) {
+    console.error('Error in search:', error);
+    searchQueue.delete(userId);
+    ctx.reply('⚠️ خطایی در جستجو رخ داد.', mainMenuKeyboard());
+  }
+}
+
+// پیدا کردن پارتنر
+async function findPartner(userId, filters) {
+  try {
+    const query = {
+      userId: { $ne: userId },
+      isOnline: true,
+      isChatting: false,
+      isSubscribed: true
+    };
+    
+    if (filters.gender) {
+      query.gender = filters.gender;
+    }
+    
+    // چک کردن صف جستجو برای یافتن پارتنر در صف
+    for (const [partnerId, data] of searchQueue.entries()) {
+      if (partnerId !== userId) {
+        const partnerUser = await User.findOne({ 
+          userId: partnerId, 
+          isOnline: true, 
+          isChatting: false, 
+          isSubscribed: true 
+        });
+        
+        if (partnerUser && (!filters.gender || partnerUser.gender === filters.gender)) {
+          return partnerUser;
+        }
+      }
+    }
+    
+    // اگر در صف پیدا نشد، از دیتابیس جستجو کن
+    const partner = await User.findOne(query).sort({ lastSeen: -1 });
+    return partner;
+  } catch (error) {
+    console.error('Error finding partner:', error);
+    return null;
+  }
+}
+
+// شروع چت
+async function startChat(ctx, user1, user2) {
+  try {
+    // ایجاد چت در دیتابیس
+    const chat = new Chat({
+      user1: user1,
+      user2: user2
+    });
+    await chat.save();
+    
+    // آپدیت وضعیت کاربران
+    await User.updateMany(
+      { userId: { $in: [user1, user2] } },
+      { isChatting: true }
+    );
+    
+    // ذخیره در حافظه
+    activeChats.set(user1, user2);
+    activeChats.set(user2, user1);
+    
+    const chatKeyboard = Markup.keyboard([
+      ['👤 نمایش پروفایل کاربر', '❌ قطع اتصال']
+    ]).resize();
+    
+    // اطلاع به کاربر اول
+    ctx.reply('✅ اتصال برقرار شد! گفتگو شروع شد.\n\n💬 حالا می‌توانید پیام، عکس یا ویس ارسال کنید.', chatKeyboard);
+    
+    // اطلاع به کاربر دوم
+    bot.telegram.sendMessage(user2, '✅ اتصال برقرار شد! گفتگو شروع شد.\n\n💬 حالا می‌توانید پیام، عکس یا ویس ارسال کنید.', chatKeyboard);
+  } catch (error) {
+    console.error('Error starting chat:', error);
+  }
+}
+
+// پایان چت
+async function endChat(ctx) {
+  const userId = ctx.from.id;
+  const partnerId = activeChats.get(userId);
+  
+  if (partnerId) {
+    try {
+      // آپدیت وضعیت چت
+      await Chat.findOneAndUpdate(
+        { 
+          $or: [
+            { user1: userId, user2: partnerId, status: 'active' },
+            { user1: partnerId, user2: userId, status: 'active' }
+          ]
+        },
+        { 
+          status: 'ended',
+          endedAt: new Date()
+        }
+      );
+      
+      // آپدیت وضعیت کاربران
+      await User.updateMany(
+        { userId: { $in: [userId, partnerId] } },
+        { isChatting: false }
+      );
+      
+      // حذف از حافظه
+      activeChats.delete(userId);
+      activeChats.delete(partnerId);
+      
+      ctx.reply(`✅ چت قطع شد.\n\n🔄 می‌توانید دوباره جستجو کنید.`, mainMenuKeyboard());
+      
+      // اطلاع به کاربر مقابل
+      bot.telegram.sendMessage(partnerId, `✅ چت قطع شد.\n\n🔄 می‌توانید دوباره جستجو کنید.`, mainMenuKeyboard());
+    } catch (error) {
+      console.error('Error ending chat:', error);
+      ctx.reply('⚠️ خطایی در قطع چت رخ داد.');
+    }
+  } else {
+    ctx.reply('⚠️ چت فعالی یافت نشد.', mainMenuKeyboard());
+  }
+}
+
+// ======================
+// src/handlers/searchHandler.js (کامل شده)
+// ======================
+
+const { Markup } = require('telegraf');
+const User = require('../models/User');
+const { mainMenuKeyboard } = require('../utils/keyboards');
+
+// وضعیت جستجو
+const searchStates = new Map();
+
+module.exports = (bot) => {
+  // منوی جستجو
+  bot.hears('🔍 جستجوی کاربران', (ctx) => {
+    ctx.reply('🔍 چه کسانی رو نشونت بدم؟', 
+      Markup.keyboard([
+        ['🏙️ هم استانی ها', '🎂 هم سن ها'],
+        ['🔎 جستجوی پیشرفته', '🆕 کاربران جدید'],
+        ['💬 بدون چت ها', '🔙 بازگشت به منوی اصلی']
+      ]).resize()
+    );
+  });
+  
+  // هم استانی ها
+  bot.hears('🏙️ هم استانی ها', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    try {
+      const user = await User.findOne({ userId: userId });
+      if (!user || !user.province) {
+        return ctx.reply('⚠️ لطفا ابتدا استان خود را در پروفایل تنظیم کنید.');
+      }
+      
+      ctx.reply(`👥 چه کسانی رو از استان ${user.province} بهت نشون بدم؟`, 
+        Markup.keyboard([
+          ['👩 فقط دخترها', '👨 فقط پسرها'],
+          ['👥 همه رو نشون بده', '🔙 بازگشت']
+        ]).resize()
+      );
+      
+      // ذخیره وضعیت
+      searchStates.set(userId, { type: 'province', province: user.province });
+    } catch (error) {
+      console.error('Error in province search:', error);
+      ctx.reply('⚠️ خطایی رخ داد.');
+    }
+  });
+
+  // هم سن ها
+  bot.hears('🎂 هم سن ها', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    try {
+      const user = await User.findOne({ userId: userId });
+      if (!user || !user.age) {
+        return ctx.reply('⚠️ لطفا ابتدا سن خود را در پروفایل تنظیم کنید.');
+      }
+      
+      ctx.reply(`👥 چه کسانی رو هم سن خودت (${user.age} ساله) بهت نشون بدم؟`, 
+        Markup.keyboard([
+          ['👩 فقط دخترها', '👨 فقط پسرها'],
+          ['👥 همه رو نشون بده', '🔙 بازگشت']
+        ]).resize()
+      );
+      
+      // ذخیره وضعیت
+      searchStates.set(userId, { type: 'age', age: user.age });
+    } catch (error) {
+      console.error('Error in age search:', error);
+      ctx.reply('⚠️ خطایی رخ داد.');
+    }
+  });
+
+  // کاربران جدید
+  bot.hears('🆕 کاربران جدید', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    try {
+      const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      
+      const newUsers = await User.find({
+        userId: { $ne: userId },
+        isSubscribed: true,
+        createdAt: { $gte: oneDayAgo }
+      }).sort({ createdAt: -1 }).limit(20);
+      
+      if (newUsers.length === 0) {
+        return ctx.reply('⚠️ کاربر جدیدی در 24 ساعت گذشته یافت نشد.');
+      }
+      
+      await showUsersList(ctx, newUsers, 0, 'کاربران جدید');
+    } catch (error) {
+      console.error('Error showing new users:', error);
+      ctx.reply('⚠️ خطایی در نمایش کاربران جدید رخ داد.');
+    }
+  });
+
+  // بدون چت ها
+  bot.hears('💬 بدون چت ها', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    try {
+      const availableUsers = await User.find({
+        userId: { $ne: userId },
+        isSubscribed: true,
+        isOnline: true,
+        isChatting: false
+      }).sort({ lastSeen: -1 }).limit(20);
+      
+      if (availableUsers.length === 0) {
+        return ctx.reply('⚠️ کاربر آنلاین و آزادی یافت نشد.');
+      }
+      
+      await showUsersList(ctx, availableUsers, 0, 'کاربران آزاد');
+    } catch (error) {
+      console.error('Error showing available users:', error);
+      ctx.reply('⚠️ خطایی در نمایش کاربران آزاد رخ داد.');
+    }
+  });
+
+  // جستجوی پیشرفته
+  bot.hears('🔎 جستجوی پیشرفته', (ctx) => {
+    ctx.reply('🔎 جستجوی پیشرفته:\n\nلطفا استان مورد نظر را وارد کنید (یا "همه" برای جستجو در تمام استان‌ها):');
+    searchStates.set(ctx.from.id, { type: 'advanced', step: 'province' });
+  });
+  
+  // نمایش با فیلتر جنسیت
+  bot.hears('👥 همه رو نشون بده', async (ctx) => {
+    await handleFilteredSearch(ctx, {});
+  });
+  
+  bot.hears('👩 فقط دخترها', async (ctx) => {
+    await handleFilteredSearch(ctx, { gender: 'female' });
+  });
+  
+  bot.hears('👨 فقط پسرها', async (ctx) => {
+    await handleFilteredSearch(ctx, { gender: 'male' });
+  });
+
+  // دریافت متن برای جستجوی پیشرفته
+  bot.on('text', async (ctx) => {
+    const userId = ctx.from.id;
+    const state = searchStates.get(userId);
+    const text = ctx.message.text;
+    
+    if (!state || state.type !== 'advanced') return;
+    
+    try {
+      if (state.step === 'province') {
+        const province = text === 'همه' ? null : text;
+        searchStates.set(userId, { 
+          type: 'advanced', 
+          step: 'gender',
+          province: province
+        });
+        
+        ctx.reply('👫 جنسیت مورد نظر:\n\nمرد، زن یا همه را وارد کنید:');
+      } 
+      else if (state.step === 'gender') {
+        let gender = null;
+        if (text === 'مرد') gender = 'male';
+        else if (text === 'زن') gender = 'female';
+        
+        searchStates.set(userId, { 
+          type: 'advanced', 
+          step: 'age',
+          province: state.province,
+          gender: gender
+        });
+        
+        ctx.reply('🎂 محدوده سنی:\n\nبه فرمت "20-30" وارد کنید (یا "همه" برای تمام سن‌ها):');
+      }
+      else if (state.step === 'age') {
+        let minAge = null, maxAge = null;
+        
+        if (text !== 'همه') {
+          const ageRange = text.split('-');
+          if (ageRange.length === 2) {
+            minAge = parseInt(ageRange[0]);
+            maxAge = parseInt(ageRange[1]);
+            
+            if (isNaN(minAge) || isNaN(maxAge) || minAge > maxAge) {
+              return ctx.reply('❌ فرمت سن اشتباه است. مثال: 20-30');
+            }
+          } else {
+            return ctx.reply('❌ فرمت سن اشتباه است. مثال: 20-30');
+          }
+        }
+        
+        // انجام جستجوی پیشرفته
+        const query = {
+          userId: { $ne: userId },
+          isSubscribed: true
+        };
+        
+        if (state.province) query.province = state.province;
+        if (state.gender) query.gender = state.gender;
+        if (minAge && maxAge) query.age = { $gte: minAge, $lte: maxAge };
+        
+        const users = await User.find(query).sort({ lastSeen: -1 }).limit(50);
+        
+        searchStates.delete(userId);
+        
+        if (users.length === 0) {
+          return ctx.reply('⚠️ کاربری با این مشخصات یافت نشد.', mainMenuKeyboard());
+        }
+        
+        await showUsersList(ctx, users, 0, 'نتایج جستجوی پیشرفته');
+      }
+    } catch (error) {
+      console.error('Error in advanced search:', error);
+      searchStates.delete(userId);
+      ctx.reply('⚠️ خطایی در جستجو رخ داد.', mainMenuKeyboard());
+    }
+  });
+
+  // هندلر callback برای نمایش پروفایل کاربران
+  bot.action(/^view_user_(\d+)$/, async (ctx) => {
+    try {
+      const targetUserId = parseInt(ctx.match[1]);
+      const user = await User.findOne({ userId: targetUserId });
+      
+      if (!user) {
+        return ctx.answerCbQuery('⚠️ کاربر یافت نشد.');
+      }
+      
+      let profileText = `👤 پروفایل کاربر:\n\n`;
+      profileText += `نام: ${user.firstName || 'نامشخص'}\n`;
+      profileText += `یوزرنیم: ${user.username ? '@' + user.username : 'ندارد'}\n`;
+      profileText += `جنسیت: ${user.gender === 'male' ? 'مرد' : user.gender === 'female' ? 'زن' : 'نامشخص'}\n`;
+      profileText += `سن: ${user.age || 'نامشخص'}\n`;
+      profileText += `استان: ${user.province || 'نامشخص'}\n`;
+      profileText += `شهر: ${user.city || 'نامشخص'}\n`;
+      profileText += `وضعیت: ${user.isOnline ? '🟢 آنلاین' : '🔴 آفلاین'}\n`;
+      profileText += `آخرین بازدید: ${formatDate(user.lastSeen)}\n`;
+      
+      const buttons = [
+        [Markup.button.callback('💬 شروع چت', `start_chat_${targetUserId}`)],
+        [Markup.button.callback('📞 درخواست تماس', `call_request_${targetUserId}`)],
+        [Markup.button.callback('❤️ افزودن به علاقمندی‌ها', `add_favorite_${targetUserId}`)],
+        [Markup.button.callback('🔙 بازگشت', 'back_to_search')]
+      ];
+      
+      if (user.photo) {
+        await ctx.editMessageMedia({
+          type: 'photo',
+          media: user.photo,
+          caption: profileText
+        }, Markup.inlineKeyboard(buttons));
+      } else {
+        await ctx.editMessageText(profileText, Markup.inlineKeyboard(buttons));
+      }
+      
+      ctx.answerCbQuery();
+    } catch (error) {
+      console.error('Error showing user profile:', error);
+      ctx.answerCbQuery('⚠️ خطایی رخ داد.');
+    }
+  });
+
+  // شروع چت با کاربر خاص
+  bot.action(/^start_chat_(\d+)$/, async (ctx) => {
+    try {
+      const userId = ctx.from.id;
+      const targetUserId = parseInt(ctx.match[1]);
+      
+      // بررسی وضعیت کاربر
+      const user = await User.findOne({ userId: userId });
+      const targetUser = await User.findOne({ userId: targetUserId });
+      
+      if (!targetUser) {
+        return ctx.answerCbQuery('⚠️ کاربر یافت نشد.');
+      }
+      
+      if (user.isChatting) {
+        return ctx.answerCbQuery('⚠️ شما در حال حاضر در چت دیگری هستید.');
+      }
+      
+      if (targetUser.isChatting) {
+        return ctx.answerCbQuery('⚠️ این کاربر در حال حاضر در چت است.');
+      }
+      
+      if (!targetUser.isOnline) {
+        return ctx.answerCbQuery('⚠️ این کاربر آفلاین است.');
+      }
+      
+      // ارسال درخواست چت
+      await bot.telegram.sendMessage(targetUserId, 
+        `💬 درخواست چت از ${user.firstName}\n\nآیا موافق شروع چت هستید؟`,
+        Markup.inlineKeyboard([
+          [Markup.button.callback('✅ قبول', `accept_chat_${userId}`)],
+          [Markup.button.callback('❌ رد', `reject_chat_${userId}`)]
+        ])
+      );
+      
+      ctx.answerCbQuery('✅ درخواست چت ارسال شد.');
+      ctx.reply('⏳ درخواست چت ارسال شد. منتظر پاسخ کاربر باشید...');
+      
+    } catch (error) {
+      console.error('Error starting chat:', error);
+      ctx.answerCbQuery('⚠️ خطایی رخ داد.');
+    }
+  });
+
+  // قبول درخواست چت
+  bot.action(/^accept_chat_(\d+)$/, async (ctx) => {
+    try {
+      const userId = ctx.from.id;
+      const requesterId = parseInt(ctx.match[1]);
+      
+      // بررسی وضعیت
+      const user = await User.findOne({ userId: userId });
+      const requester = await User.findOne({ userId: requesterId });
+      
+      if (!requester) {
+        return ctx.answerCbQuery('⚠️ کاربر یافت نشد.');
+      }
+      
+      if (user.isChatting || requester.isChatting) {
+        return ctx.answerCbQuery('⚠️ یکی از شما در حال حاضر در چت است.');
+      }
+      
+      // شروع چت
+      await startDirectChat(ctx, userId, requesterId);
+      ctx.answerCbQuery('✅ چت شروع شد.');
+      
+    } catch (error) {
+      console.error('Error accepting chat:', error);
+      ctx.answerCbQuery('⚠️ خطایی رخ داد.');
+    }
+  });
+
+  // رد درخواست چت
+  bot.action(/^reject_chat_(\d+)$/, async (ctx) => {
+    try {
+      const requesterId = parseInt(ctx.match[1]);
+      
+      await bot.telegram.sendMessage(requesterId, 
+        '❌ درخواست چت شما رد شد.');
+      
+      ctx.answerCbQuery('❌ درخواست رد شد.');
+      await ctx.editMessageText('❌ درخواست چت رد شد.');
+      
+    } catch (error) {
+      console.error('Error rejecting chat:', error);
+      ctx.answerCbQuery('⚠️ خطایی رخ داد.');
+    }
+  });
+};
+
+// تابع نمایش فیلتر شده
+async function handleFilteredSearch(ctx, filters) {
+  const userId = ctx.from.id;
+  const state = searchStates.get(userId);
+  
+  if (!state) {
+    return ctx.reply('⚠️ لطفا ابتدا نوع جستجو را انتخاب کنید.', mainMenuKeyboard());
+  }
+  
+  try {
+    let users = [];
+    
+    if (state.type === 'province') {
+      users = await searchByProvince(userId, state.province, filters);
+    } else if (state.type === 'age') {
+      users = await searchByAge(userId, state.age, filters);
+    }
+    
+    searchStates.delete(userId);
+    
+    if (users.length === 0) {
+      return ctx.reply('⚠️ کاربری با این مشخصات یافت نشد.', mainMenuKeyboard());
+    }
+    
+    const title = state.type === 'province' ? `کاربران ${state.province}` : `کاربران هم سن`;
+    await showUsersList(ctx, users, 0, title);
+  } catch (error) {
+    console.error('Error in filtered search:', error);
+    ctx.reply('⚠️ خطایی در جستجو رخ داد.', mainMenuKeyboard());
+  }
+}
+
+// جستجو بر اساس استان
+async function searchByProvince(userId, province, filters) {
+  const query = {
+    userId: { $ne: userId },
+    isSubscribed: true,
+    province: province
+  };
+  
+  if (filters.gender) {
+    query.gender = filters.gender;
+  }
+  
+  return await User.find(query).limit(50).sort({ lastSeen: -1 });
+}
+
+// جستجو بر اساس سن
+async function searchByAge(userId, age, filters) {
+  const query = {
+    userId: { $ne: userId },
+    isSubscribed: true,
+    age: { $gte: age - 2, $lte: age + 2 } // محدوده ± 2 سال
+  };
+  
+  if (filters.gender) {
+    query.gender = filters.gender;
+  }
+  
+  return await User.find(query).limit(50).sort({ lastSeen: -1 });
+}
+
+// نمایش لیست کاربران
+async function showUsersList(ctx, users, page = 0, title = 'نتایج جستجو') {
+  const pageSize = 5;
+  const start = page * pageSize;
+  const end = start + pageSize;
+  const pageUsers = users.slice(start, end);
+  
+  if (pageUsers.length === 0) {
+    return ctx.reply('⚠️ کاربری یافت نشد.', mainMenuKeyboard());
+  }
+  
+  let message = `👥 ${title} (صفحه ${page + 1} از ${Math.ceil(users.length / pageSize)}):\n\n`;
+  const buttons = [];
+  
+  pageUsers.forEach((user, index) => {
+    const globalIndex = start + index + 1;
+    const status = user.isOnline ? '🟢' : user.isChatting ? '💬' : '🔴';
+    
+    message += `${globalIndex}. ${status} ${user.firstName}\n`;
+    message += `   👤 ${user.gender === 'male' ? 'مرد' : user.gender === 'female' ? 'زن' : 'نامشخص'}`;
+    if (user.age) message += ` | ${user.age} ساله`;
+    if (user.province) message += ` | ${user.province}`;
+    message += `\n   ⏰ ${formatDate(user.lastSeen)}\n\n`;
+    
+    buttons.push([Markup.button.callback(
+      `👤 ${user.firstName}`, 
+      `view_user_${user.userId}`
+    )]);
+  });
+  
+  // دکمه‌های ناوبری
+  const navButtons = [];
+  if (page > 0) {
+    navButtons.push(Markup.button.callback('◀️ قبلی', `page_${page-1}`));
+  }
+  if (end < users.length) {
+    navButtons.push(Markup.button.callback('▶️ بعدی', `page_${page+1}`));
+  }
+  
+  if (navButtons.length > 0) {
+    buttons.push(navButtons);
+  }
+  
+  buttons.push([Markup.button.callback('🔙 بازگشت', 'back_to_main')]);
+  
+  await ctx.reply(message, Markup.inlineKeyboard(buttons));
+}
+
+// شروع چت مستقیم
+async function startDirectChat(ctx, user1, user2) {
+  try {
+    const Chat = require('../models/Chat');
+    
+    // ایجاد چت
+    const chat = new Chat({
+      user1: user1,
+      user2: user2,
+      type: 'direct'
+    });
+    await chat.save();
+    
+    // آپدیت وضعیت کاربران
+    await User.updateMany(
+      { userId: { $in: [user1, user2] } },
+      { isChatting: true }
+    );
+    
+    // ذخیره در حافظه
+    const activeChats = require('./anonymousChatHandler').activeChats || new Map();
+    activeChats.set(user1, user2);
+    activeChats.set(user2, user1);
+    
+    const chatKeyboard = Markup.keyboard([
+      ['👤 نمایش پروفایل کاربر', '❌ قطع اتصال']
+    ]).resize();
+    
+    // اطلاع به هر دو کاربر
+    const user1Data = await User.findOne({ userId: user1 });
+    const user2Data = await User.findOne({ userId: user2 });
+    
+    ctx.reply(`✅ چت با ${user2Data.firstName} شروع شد!`, chatKeyboard);
+    bot.telegram.sendMessage(user2, `✅ چت با ${user1Data.firstName} شروع شد!`, chatKeyboard);
+    
+  } catch (error) {
+    console.error('Error starting direct chat:', error);
+  }
+}
+
+function formatDate(date) {
+  if (!date) return 'نامشخص';
+  return new Date(date).toLocaleString('fa-IR');
+}
+
+// ======================
+// src/handlers/nearbyHandler.js (اصلاح شده)
+// ======================
+
+const { Markup } = require('telegraf');
+const User = require('../models/User');
+const { mainMenuKeyboard } = require('../utils/keyboards');
+
+module.exports = (bot) => {
+  // منوی افراد نزدیک
+  bot.hears('📍 افراد نزدیک', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    try {
+      const user = await User.findOne({ userId: userId });
+      
+      if (!user || !user.location || user.location.coordinates[0] === 0) {
+        return ctx.reply(
+          '📍 برای یافتن افراد نزدیک، باید موقعیت خود را ثبت کنید!',
+          Markup.keyboard([
+            ['📍 ثبت موقعیت من'],
+            ['🔙 بازگشت به منوی اصلی']
+          ]).resize()
+        );
+      }
+      
+      ctx.reply('👥 چه افرادی را نشان دهم؟', 
+        Markup.keyboard([
+          ['👩 فقط دخترها', '👨 فقط پسرها'],
+          ['👥 همه افراد نزدیک', '⚙️ تنظیم فاصله'],
+          ['🔙 بازگشت به منوی اصلی']
+        ]).resize()
+      );
+    } catch (error) {
+      console.error('Error in nearby menu:', error);
+      ctx.reply('⚠️ خطایی رخ داد.');
+    }
+  });
+  
+  // ثبت موقعیت
+  bot.hears('📍 ثبت موقعیت من', (ctx) => {
+    ctx.reply(
+      '📍 لطفا GPS گوشی خود را روشن کنید و روی دکمه زیر کلیک کنید:',
+      Markup.keyboard([
+        [Markup.button.locationRequest('📍 ارسال موقعیت مکانی')],
+        ['🔙 بازگشت']
+      ]).resize()
+    );
+  });
+
+  // تنظیم فاصله
+  bot.hears('⚙️ تنظیم فاصله', (ctx) => {
+    ctx.reply(
+      '📏 فاصله مورد نظر را انتخاب کنید:',
+      Markup.keyboard([
+        ['1 کیلومتر', '5 کیلومتر'],
+        ['10 کیلومتر', '20 کیلومتر'],
+        ['50 کیلومتر', '🔙 بازگشت']
+      ]).resize()
+    );
+  });
+  
+  // دریافت موقعیت
+  bot.on('location', async (ctx) => {
+    const userId = ctx.from.id;
+    const location = ctx.message.location;
+    
+    try {
+      await User.findOneAndUpdate(
+        { userId: userId },
+        {
+          location: {
+            type: 'Point',
+            coordinates: [location.longitude, location.latitude]
+          }
+        }
+      );
+      
+      ctx.reply('✅ موقعیت مکانی شما با موفقیت ثبت شد!\n\n🗺️ حالا می‌توانید افراد نزدیک را جستجو کنید.', mainMenuKeyboard());
+      
+      // نمایش افراد نزدیک به طور خودکار
+      setTimeout(() => {
+        showNearbyUsers(ctx, {}, 10);
+      }, 1000);
+      
+    } catch (error) {
+      console.error('Error saving location:', error);
+      ctx.reply('⚠️ خطایی در ثبت موقعیت رخ داد.');
+    }
+  });
+  
+  // نمایش افراد نزدیک
+  bot.hears('👥 همه افراد نزدیک', async (ctx) => {
+    await showNearbyUsers(ctx, {}, 10);
+  });
+  
+  bot.hears('👩 فقط دخترها', async (ctx) => {
+    await showNearbyUsers(ctx, { gender: 'female' }, 10);
+  });
+  
+  bot.hears('👨 فقط پسرها', async (ctx) => {
+    await showNearbyUsers(ctx, { gender: 'male' }, 10);
+  });
+
+  // فاصله‌های مختلف
+  bot.hears('1 کیلومتر', async (ctx) => {
+    await showNearbyUsers(ctx, {}, 1);
+  });
+
+  bot.hears('5 کیلومتر', async (ctx) => {
+    await showNearbyUsers(ctx, {}, 5);
+  });
+
+  bot.hears('10 کیلومتر', async (ctx) => {
+    await showNearbyUsers(ctx, {}, 10);
+  });
+
+  bot.hears('20 کیلومتر', async (ctx) => {
+    await showNearbyUsers(ctx, {}, 20);
+  });
+
+  bot.hears('50 کیلومتر', async (ctx) => {
+    await showNearbyUsers(ctx, {}, 50);
+  });
+};
+
+async function showNearbyUsers(ctx, filters, maxDistance = 10) {
+  const userId = ctx.from.id;
+  
+  try {
+    const user = await User.findOne({ userId: userId });
+    if (!user.location || user.location.coordinates[0] === 0) {
+      return ctx.reply('⚠️ لطفا ابتدا موقعیت خود را ثبت کنید.');
+    }
+    
+    const query = {
+      userId: { $ne: userId },
+      isSubscribed: true,
+      location: {
+        $near: {
+          $geometry: {
+            type: 'Point',
+            coordinates: user.location.coordinates
+          },
+          $maxDistance: maxDistance * 1000 // تبدیل به متر
+        }
+      }
+    };
+    
+    if (filters.gender) {
+      query.gender = filters.gender;
+    }
+    
+    const nearbyUsers = await User.find(query).limit(20);
+    
+    if (nearbyUsers.length === 0) {
+      return ctx.reply(`⚠️ کاربری در شعاع ${maxDistance} کیلومتری شما یافت نشد.\n\n💡 می‌توانید فاصله جستجو را افزایش دهید.`);
+    }
+    
+    let message = `📍 افراد نزدیک (در شعاع ${maxDistance} کیلومتر):\n\n`;
+    const buttons = [];
+    
+    nearbyUsers.forEach((nearbyUser, index) => {
+      const distance = calculateDistance(
+        user.location.coordinates[1], user.location.coordinates[0],
+        nearbyUser.location.coordinates[1], nearbyUser.location.coordinates[0]
+      );
+      
+      const status = nearbyUser.isOnline ? '🟢' : nearbyUser.isChatting ? '💬' : '🔴';
+      
+      message += `${index + 1}. ${status} ${nearbyUser.firstName}\n`;
+      message += `   📍 فاصله: ${distance.toFixed(1)} کیلومتر\n`;
+      message += `   👤 ${nearbyUser.gender === 'male' ? 'مرد' : nearbyUser.gender === 'female' ? 'زن' : 'نامشخص'}`;
+      if (nearbyUser.age) message += ` | ${nearbyUser.age} ساله`;
+      message += `\n   ⏰ ${formatDate(nearbyUser.lastSeen)}\n\n`;
+      
+      buttons.push([Markup.button.callback(
+        `${nearbyUser.firstName} (${distance.toFixed(1)}km)`, 
+        `view_user_${nearbyUser.userId}`
+      )]);
+    });
+    
+    buttons.push([
+      Markup.button.callback('🔄 بروزرسانی', 'refresh_nearby'),
+      Markup.button.callback('⚙️ تنظیمات', 'nearby_settings')
+    ]);
+    
+    buttons.push([Markup.button.callback('🔙 بازگشت', 'back_to_main')]);
+    
+    await ctx.reply(message, Markup.inlineKeyboard(buttons));
+    
+  } catch (error) {
+    console.error('Error showing nearby users:', error);
+    ctx.reply('⚠️ خطایی در نمایش افراد نزدیک رخ داد.');
+  }
+}
+
+function calculateDistance(lat1, lon1, lat2, lon2) {
+  const R = 6371; // شعاع زمین در کیلومتر
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = 
+    Math.sin(dLat/2) * Math.sin(dLat/2) +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * 
+    Math.sin(dLon/2) * Math.sin(dLon/2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+}
+
+function formatDate(date) {
+  return new Date(date).toLocaleString('fa-IR');
+}
+
+// ======================
+// src/handlers/profileHandler.js (اصلاح شده - بخشی)
+// ======================
+
+// اضافه کردن قابلیت مشاهده علاقمندی‌ها و مسدود شدگان
+bot.hears('❤️ علاقمندی‌ها', async (ctx) => {
+  const userId = ctx.from.id;
+  
+  try {
+    const user = await User.findOne({ userId: userId }).populate('favorites');
+    
+    if (!user.favorites || user.favorites.length === 0) {
+      return ctx.reply('💔 هنوز کسی را به علاقمندی‌ها اضافه نکرده‌اید.');
+    }
+    
+    const favoriteUsers = await User.find({ userId: { $in: user.favorites } });
+    
+    let message = '❤️ لیست علاقمندی‌های شما:\n\n';
+    const buttons = [];
+    
+    favoriteUsers.forEach((fav, index) => {
+      const status = fav.isOnline ? '🟢' : '🔴';
+      message += `${index + 1}. ${status} ${fav.firstName}\n`;
+      message += `   👤 ${fav.gender === 'male' ? 'مرد' : 'زن'} | ${fav.age || 'نامشخص'} ساله\n`;
+      message += `   📍 ${fav.province || 'نامشخص'}\n\n`;
+      
+      buttons.push([Markup.button.callback(
+        `👤 ${fav.firstName}`, 
+        `view_user_${fav.userId}`
+      )]);
+    });
+    
+    buttons.push([Markup.button.callback('🔙 بازگشت', 'back_to_profile')]);
+    
+    await ctx.reply(message, Markup.inlineKeyboard(buttons));
+    
+  } catch (error) {
+    console.error('Error showing favorites:', error);
+    ctx.reply('⚠️ خطایی رخ داد.');
+  }
+});
+
+// ======================
+// src/models/Chat.js (اصلاح شده)
+// ======================
+
+const mongoose = require('mongoose');
+
+const chatSchema = new mongoose.Schema({
+  user1: { type: Number, required: true },
+  user2: { type: Number, required: true },
+  type: { type: String, enum: ['random', 'direct'], default: 'random' },
+  startedAt: { type: Date, default: Date.now },
+  endedAt: Date,
+  messages: [{
+    from: Number,
+    type: { type: String, enum: ['text', 'photo', 'voice', 'video'], default: 'text' },
+    text: String,
+    fileId: String,
+    timestamp: { type: Date, default: Date.now }
+  }],
+  status: { type: String, enum: ['active', 'ended'], default: 'active' },
+  rating: {
+    user1Rating: { type: Number, min: 1, max: 5 },
+    user2Rating: { type: Number, min: 1, max: 5 }
+  }
+});
+
+chatSchema.index({ user1: 1, user2: 1 });
+chatSchema.index({ status: 1 });
+chatSchema.index({ startedAt: -1 });
+
+module.exports = mongoose.model('Chat', chatSchema);
+
+// ======================
+// src/utils/keyboards.js (اصلاح شده)
+// ======================
+
+const { Markup } = require('telegraf');
+
+// منوی اصلی
+const mainMenuKeyboard = () => {
+  return Markup.keyboard([
+    ['🔗 به یک ناشناس وصلم کن', '📍 افراد نزدیک'],
+    ['🔍 جستجوی کاربران', '👤 پروفایل من'],
+    ['📊 آمار من', 'ℹ️ راهنما', '📢 معرفی ربات']
+  ]).resize();
+};
+
+// منوی چت ناشناس
+const anonymousMenuKeyboard = () => {
+  return Markup.keyboard([
+    ['🎲 جستجوی شانسی'],
+    ['👩 جستجوی دختر', '👨 جستجوی پسر'],
+    ['🔙 بازگشت به منوی اصلی']
+  ]).resize();
+};
+
+// منوی پروفایل کامل
+const profileMenuKeyboard = () => {
+  return Markup.keyboard([
+    ['✏️ ویرایش پروفایل', '🖼️ تغییر عکس'],
+    ['📍 تغییر موقعیت', '❤️ علاقمندی‌ها'],
+    ['🚫 کاربران مسدود شده', '📈 آمار فعالیت'],
+    ['🔙 بازگشت به منوی اصلی']
+  ]).resize();
+};
+
+// منوی ویرایش پروفایل
+const editProfileKeyboard = () => {
+  return Markup.keyboard([
+    ['✏️ تغییر نام', '🚻 تغییر جنسیت'],
+    ['🎂 تغییر سن', '🏙️ تغییر استان'],
+    ['🏘️ تغییر شهر', '📝 تغییر بیو'],
+    ['🔙 بازگشت به پروفایل']
+  ]).resize();
+};
+
+module.exports = {
+  mainMenuKeyboard,
+  anonymousMenuKeyboard,
+  profileMenuKeyboard,
+  editProfileKeyboard
+};
+
+// ======================
+// src/handlers/adminHandler.js (اصلاح شده و کامل)
+// ======================
+
+const User = require('../models/User');
+const Channel = require('../models/Channel');
+const Chat = require('../models/Chat');
+
+module.exports = (bot) => {
+  // دستورات ادمین
+  bot.command('admin', async (ctx) => {
+    const userId = ctx.from.id;
+    
+    // بررسی ادمین بودن
+    if (userId.toString() !== process.env.ADMIN_ID) {
+      return ctx.reply('❌ دسترسی غیرمجاز.');
+    }
+    
+    ctx.reply('👨‍💼 پنل مدیریت:', adminKeyboard());
+  });
+  
+  // آمار ربات
+  bot.hears('📊 آمار ربات', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    try {
+      const totalUsers = await User.countDocuments();
+      const onlineUsers = await User.countDocuments({ isOnline: true });
+      const chattingUsers = await User.countDocuments({ isChatting: true });
+      const subscribedUsers = await User.countDocuments({ isSubscribed: true });
+      const maleUsers = await User.countDocuments({ gender: 'male' });
+      const femaleUsers = await User.countDocuments({ gender: 'female' });
+      const totalChats = await Chat.countDocuments();
+      const activeChats = await Chat.countDocuments({ status: 'active' });
+      
+      // آمار امروز
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const todayUsers = await User.countDocuments({ createdAt: { $gte: today } });
+      const todayChats = await Chat.countDocuments({ startedAt: { $gte: today } });
+      
+      const stats = `
+📊 آمار کامل ربات:
+
+👥 کاربران:
+  • کل کاربران: ${totalUsers}
+  • کاربران فعال: ${subscribedUsers}
+  • آنلاین: ${onlineUsers}
+  • در حال چت: ${chattingUsers}
+  • مردان: ${maleUsers}
+  • زنان: ${femaleUsers}
+  • ثبت نام امروز: ${todayUsers}
+
+💬 چت‌ها:
+  • کل چت‌ها: ${totalChats}
+  • چت‌های فعال: ${activeChats}
+  • چت‌های امروز: ${todayChats}
+
+⏰ آخرین آپدیت: ${new Date().toLocaleString('fa-IR')}
+            `;
+            
+      ctx.reply(stats);
+    } catch (error) {
+      console.error('Error getting stats:', error);
+      ctx.reply('⚠️ خطایی در دریافت آمار رخ داد.');
+    }
+  });
+  
+  // ارسال پیام همگانی
+  bot.hears('📢 ارسال پیام همگانی', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    ctx.reply('📝 لطفا پیام همگانی را وارد کنید:\n\n⚠️ برای لغو /cancel بزنید');
+    setAdminState(ctx.from.id, 'broadcast');
+  });
+
+  // مدیریت کاربران
+  bot.hears('👥 مدیریت کاربران', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    ctx.reply('👥 مدیریت کاربران:', 
+      Markup.keyboard([
+        ['🔍 جستجوی کاربر', '📋 لیست کاربران فعال'],
+        ['🚫 مسدود کردن کاربر', '✅ رفع مسدودیت'],
+        ['📊 آمار تفصیلی', '🔙 بازگشت']
+      ]).resize()
+    );
+  });
+
+  // جستجوی کاربر
+  bot.hears('🔍 جستجوی کاربر', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    ctx.reply('🔍 آیدی عددی کاربر را وارد کنید:');
+    setAdminState(ctx.from.id, 'search_user');
+  });
+
+  // لیست کاربران فعال
+  bot.hears('📋 لیست کاربران فعال', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    try {
+      const activeUsers = await User.find({ 
+        isOnline: true, 
+        isSubscribed: true 
+      }).sort({ lastSeen: -1 }).limit(20);
+      
+      if (activeUsers.length === 0) {
+        return ctx.reply('⚠️ کاربر فعالی یافت نشد.');
+      }
+      
+      let message = '📋 کاربران فعال:\n\n';
+      activeUsers.forEach((user, index) => {
+        const status = user.isChatting ? '💬' : '🟢';
+        message += `${index + 1}. ${status} ${user.firstName} (${user.userId})\n`;
+        message += `   📍 ${user.province || 'نامشخص'} | ${user.gender === 'male' ? 'مرد' : 'زن'}\n`;
+        message += `   ⏰ ${new Date(user.lastSeen).toLocaleString('fa-IR')}\n\n`;
+      });
+      
+      ctx.reply(message);
+    } catch (error) {
+      console.error('Error getting active users:', error);
+      ctx.reply('⚠️ خطایی رخ داد.');
+    }
+  });
+  
+  // تغییر کانال‌ها
+  bot.hears('🔗 تغییر کانال‌ها', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    const currentChannels = await Channel.find({ required: true });
+    let channelsList = 'کانال‌های فعلی:\n\n';
+    
+    if (currentChannels.length === 0) {
+      channelsList += 'هیچ کانالی تنظیم نشده است.\n\n';
+    } else {
+      currentChannels.forEach((channel, index) => {
+        channelsList += `${index + 1}. ${channel.username} (${channel.name})\n`;
+      });
+    }
+    
+    channelsList += '\n📝 برای تغییر، یوزرنیم کانال‌ها را به فرمت زیر وارد کنید:\n@channel1 @channel2\n\n⚠️ برای حذف همه: DELETE_ALL';
+    
+    ctx.reply(channelsList);
+    setAdminState(ctx.from.id, 'change_channels');
+  });
+
+  // ریستارت ربات
+  bot.hears('🔄 ربات رو ریستارت کن', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    ctx.reply('⚠️ آیا مطمئن هستید؟', 
+      Markup.keyboard([
+        ['✅ بله، ریستارت کن', '❌ لغو'],
+        ['🔙 بازگشت']
+      ]).resize()
+    );
+  });
+
+  bot.hears('✅ بله، ریستارت کن', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    ctx.reply('🔄 ربات در حال ریستارت...');
+    
+    setTimeout(() => {
+      process.exit(1); // خروج از برنامه برای ریستارت توسط PM2
+    }, 2000);
+  });
+  
+  // دریافت پیام‌های ادمین
+  bot.on('text', async (ctx) => {
+    if (ctx.from.id.toString() !== process.env.ADMIN_ID) return;
+    
+    const adminState = getAdminState(ctx.from.id);
+    const text = ctx.message.text;
+    
+    if (!adminState) return;
+    
+    if (adminState === 'broadcast') {
+      if (text === '/cancel') {
+        clearAdminState(ctx.from.id);
+        return ctx.reply('❌ عملیات لغو شد.', adminKeyboard());
+      }
+      await broadcastMessage(ctx, text);
+      clearAdminState(ctx.from.id);
+    } 
+    else if (adminState === 'change_channels') {
+      if (text === '/cancel') {
+        clearAdminState(ctx.from.id);
+        return ctx.reply('❌ عملیات لغو شد.', adminKeyboard());
+      }
+      await updateChannels(ctx, text);
+      clearAdminState(ctx.from.id);
+    }
+    else if (adminState === 'search_user') {
+      if (text === '/cancel') {
+        clearAdminState(ctx.from.id);
+        return ctx.reply('❌ عملیات لغو شد.', adminKeyboard());
+      }
+      await searchUser(ctx, text);
+      clearAdminState(ctx.from.id);
+    }
+  });
+};
+
+// مدیریت وضعیت ادمین
+const adminStates = new Map();
+
+function setAdminState(userId, state) {
+  adminStates.set(userId, state);
+}
+
+function getAdminState(userId) {
+  return adminStates.get(userId);
+}
+
+function clearAdminState(userId) {
+  adminStates.delete(userId);
+}
+
+// پخش پیام همگانی
+async function broadcastMessage(ctx, message) {
+  try {
+    ctx.reply('⏳ در حال ارسال پیام همگانی...');
+    
+    const users = await User.find({ isSubscribed: true });
+    let successCount = 0;
+    let failCount = 0;
+    
+    for (const user of users) {
+      try {
+        await ctx.telegram.sendMessage(user.userId, `📢 پیام مدیریت:\n\n${message}`);
+        successCount++;
+        
+        // تاخیر برای جلوگیری از محدودیت تلگرام
+        if (successCount % 20 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+        } else {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      } catch (error) {
+        failCount++;
+        if (error.description && error.description.includes('blocked')) {
+          // کاربر ربات را بلاک کرده
+          await User.findOneAndUpdate(
+            { userId: user.userId },
+            { isBlocked: true }
+          );
+        }
+      }
+    }
+    
+    const report = `✅ گزارش ارسال پیام همگانی:
+
+📊 آمار:
+  • موفق: ${successCount}
+  • ناموفق: ${failCount}
+  • کل: ${users.length}
+  • درصد موفقیت: ${Math.round((successCount / users.length) * 100)}%
+
+⏰ زمان پایان: ${new Date().toLocaleString('fa-IR')}`;
+    
+    ctx.reply(report, adminKeyboard());
+  } catch (error) {
+    console.error('Error broadcasting:', error);
+    ctx.reply('⚠️ خطایی در ارسال پیام همگانی رخ داد.', adminKeyboard());
+  }
+}
+
+// به‌روزرسانی کانال‌ها
+async function updateChannels(ctx, channelsText) {
+  try {
+    if (channelsText === 'DELETE_ALL') {
+      await Channel.deleteMany({});
+      return ctx.reply('✅ تمام کانال‌ها حذف شدند.', adminKeyboard());
+    }
+    
+    const channels = channelsText.split(' ').filter(channel => channel.startsWith('@'));
+    
+    if (channels.length === 0) {
+      return ctx.reply('❌ هیچ کانال معتبری یافت نشد.');
+    }
+    
+    // حذف کانال‌های قبلی
+    await Channel.deleteMany({});
+    
+    // اضافه کردن کانال‌های جدید
+    const savedChannels = [];
+    for (const channelUsername of channels) {
+      try {
+        // بررسی معتبر بودن کانال
+        const chatInfo = await ctx.telegram.getChat(channelUsername);
+        
+        const channel = await Channel.create({
+          username: channelUsername,
+          name: chatInfo.title || channelUsername.replace('@', ''),
+          required: true,
+          memberCount: chatInfo.members_count || 0
+        });
+        
+        savedChannels.push(channel);
+      } catch (error) {
+        console.error(`Error adding channel ${channelUsername}:`, error);
+      }
+    }
+    
+    let response = `✅ کانال‌ها بروزرسانی شدند:\n\n`;
+    savedChannels.forEach((channel, index) => {
+      response += `${index + 1}. ${channel.username} (${channel.name})\n`;
+    });
+    
+    ctx.reply(response, adminKeyboard());
+  } catch (error) {
+    console.error('Error updating channels:', error);
+    ctx.reply('⚠️ خطایی در بروزرسانی کانال‌ها رخ داد.', adminKeyboard());
+  }
+}
+
+// جستجوی کاربر
+async function searchUser(ctx, userId) {
+  try {
+    const userIdNum = parseInt(userId);
+    if (isNaN(userIdNum)) {
+      return ctx.reply('❌ آیدی کاربر باید عدد باشد.');
+    }
+    
+    const user = await User.findOne({ userId: userIdNum });
+    if (!user) {
+      return ctx.reply('❌ کاربری با این آیدی یافت نشد.');
+    }
+    
+    let userInfo = `👤 اطلاعات کاربر:\n\n`;
+    userInfo += `🆔 آیدی: ${user.userId}\n`;
+    userInfo += `👤 نام: ${user.firstName || 'نامشخص'}\n`;
+    userInfo += `📱 یوزرنیم: ${user.username ? '@' + user.username : 'ندارد'}\n`;
+    userInfo += `🚻 جنسیت: ${user.gender === 'male' ? 'مرد' : user.gender === 'female' ? 'زن' : 'نامشخص'}\n`;
+    userInfo += `🎂 سن: ${user.age || 'نامشخص'}\n`;
+    userInfo += `🏙️ استان: ${user.province || 'نامشخص'}\n`;
+    userInfo += `🏘️ شهر: ${user.city || 'نامشخص'}\n`;
+    userInfo += `📅 ثبت نام: ${new Date(user.createdAt).toLocaleDateString('fa-IR')}\n`;
+    userInfo += `⏰ آخرین فعالیت: ${new Date(user.lastSeen).toLocaleString('fa-IR')}\n`;
+    userInfo += `🟢 وضعیت: ${user.isOnline ? 'آنلاین' : 'آفلاین'}\n`;
+    userInfo += `💬 در چت: ${user.isChatting ? 'بله' : 'خیر'}\n`;
+    userInfo += `✅ عضویت: ${user.isSubscribed ? 'فعال' : 'غیرفعال'}\n`;
+    userInfo += `🪙 سکه: ${user.coins || 0}\n`;
+    
+    // گرفتن آمار چت کاربر
+    const totalChats = await Chat.countDocuments({
+      $or: [{ user1: userIdNum }, { user2: userIdNum }]
+    });
+    
+    userInfo += `💬 تعداد چت‌ها: ${totalChats}\n`;
+    
+    const buttons = [
+      [
+        Markup.button.callback('💬 ارسال پیام', `admin_message_${userIdNum}`),
+        Markup.button.callback('🚫 مسدود', `admin_block_${userIdNum}`)
+      ],
+      [
+        Markup.button.callback('🪙 تغییر سکه', `admin_coins_${userIdNum}`),
+        Markup.button.callback('📊 آمار کامل', `admin_stats_${userIdNum}`)
+      ],
+      [Markup.button.callback('🔙 بازگشت', 'admin_back')]
+    ];
+    
+    if (user.photo) {
+      await ctx.replyWithPhoto(user.photo, {
+        caption: userInfo,
+        reply_markup: { inline_keyboard: buttons }
+      });
+    } else {
+      await ctx.reply(userInfo, Markup.inlineKeyboard(buttons));
+    }
+    
+  } catch (error) {
+    console.error('Error searching user:', error);
+    ctx.reply('⚠️ خطایی در جستجوی کاربر رخ داد.');
+  }
+}
+
+// کیبورد ادمین
+const adminKeyboard = () => {
+  return Markup.keyboard([
+    ['📊 آمار ربات', '👥 مدیریت کاربران'],
+    ['📢 ارسال پیام همگانی', '🔗 تغییر کانال‌ها'],
+    ['🔄 ربات رو ریستارت کن', '📋 گزارش‌ها'],
+    ['🔙 بازگشت به منوی اصلی']
+  ]).resize();
+};
+
+// ======================
+// src/handlers/menuHandler.js (اصلاح و کامل شده)
+// ======================
+
+const { mainMenuKeyboard } = require('../utils/keyboards');
+const User = require('../models/User');
+const Chat = require('../models/Chat');
+
+module.exports = (bot) => {
+  // بازگشت به منوی اصلی
+  bot.hears(['🔙 بازگشت به منوی اصلی', '🔙 بازگشت'], (ctx) => {
+    ctx.reply('📱 منوی اصلی:', mainMenuKeyboard());
+  });
+  
+  // راهنما
+  bot.hears('ℹ️ راهنما', (ctx) => {
+    const helpText = `
+📖 راهنمای کامل ربات:
+
+🔗 چت ناشناس:
+• با کاربران تصادفی چت کنید
+• امکان انتخاب جنسیت مورد نظر
+• ارسال متن، عکس و پیام صوتی
+
+📍 افراد نزدیک:
+• یافتن کاربران در اطراف شما
+• تنظیم فاصله جستجو
+• فیلتر بر اساس جنسیت
+
+🔍 جستجوی کاربران:
+• جستجو بر اساس استان
+• جستجو بر اساس سن
+• جستجوی پیشرفته
+• مشاهده کاربران جدید
+
+👤 پروفایل:
+• تنظیم اطلاعات شخصی
+• آپلود عکس پروفایل
+• مدیریت علاقمندی‌ها
+
+📊 ویژگی‌های خاص:
+• سیستم امتیازدهی
+• گزارش کاربران
+• مسدود کردن افراد
+
+🔐 حریم خصوصی:
+• چت‌های کاملاً ناشناس
+• عدم ذخیره اطلاعات حساس
+• امکان مسدود کردن
+
+💡 نکات مهم:
+• برای استفاده حتماً در کانال‌ها عضو شوید
+• موقعیت مکانی فقط برای یافتن افراد نزدیک
+• از ادب و احترام در چت‌ها فراموش نکنید
+
+⚠️ قوانین:
+• ارسال محتوای نامناسب ممنوع
+• تهدید و توهین موجب مسدودی
+• احترام به سایر کاربران
+
+🆘 پشتیبانی: @your_support_bot
+    `;
+    
+    ctx.reply(helpText);
+  });
+  
+  // آمار من
+  bot.hears('📊 آمار من', async (ctx) => {
+    try {
+      const userId = ctx.from.id;
+      
+      // دریافت اطلاعات کاربر
+      const user = await User.findOne({ userId: userId });
+      if (!user) {
+        return ctx.reply('⚠️ اطلاعات کاربری یافت نشد.');
+      }
+      
+      // محاسبه آمار چت‌ها
+      const totalChats = await Chat.countDocuments({
+        $or: [{ user1: userId }, { user2: userId }]
+      });
+      
+      const completedChats = await Chat.countDocuments({
+        $or: [{ user1: userId }, { user2: userId }],
+        status: 'ended'
+      });
+      
+      const activeChats = await Chat.countDocuments({
+        $or: [{ user1: userId }, { user2: userId }],
+        status: 'active'
+      });
+      
+      // آمار پیام‌ها
+      const chatsWithMessages = await Chat.find({
+        $or: [{ user1: userId }, { user2: userId }]
+      });
+      
+      let totalMessages = 0;
+      chatsWithMessages.forEach(chat => {
+        totalMessages += chat.messages.filter(msg => msg.from === userId).length;
+      });
+      
+      // آمار امروز
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      
+      const todayChats = await Chat.countDocuments({
+        $or: [{ user1: userId }, { user2: userId }],
+        startedAt: { $gte: today }
+      });
+      
+      // محاسبه مدت عضویت
+      const memberSince = Math.ceil((Date.now() - user.createdAt.getTime()) / (1000 * 60 * 60 * 24));
+      
+      const stats = `
+📊 آمار شخصی شما:
+
+👤 اطلاعات کلی:
+  • نام: ${user.firstName}
+  • جنسیت: ${user.gender === 'male' ? 'مرد' : user.gender === 'female' ? 'زن' : 'تنظیم نشده'}
+  • سن: ${user.age || 'تنظیم نشده'}
+  • استان: ${user.province || 'تنظیم نشده'}
+  • مدت عضویت: ${memberSince} روز
+
+💬 آمار چت‌ها:
+  • کل چت‌ها: ${totalChats}
+  • چت‌های تمام شده: ${completedChats}
+  • چت‌های فعال: ${activeChats}
+  • چت‌های امروز: ${todayChats}
+
+📝 آمار پیام‌ها:
+  • کل پیام‌های ارسالی: ${totalMessages}
+  • میانگین پیام در هر چت: ${totalChats > 0 ? Math.round(totalMessages / totalChats) : 0}
+
+🪙 امتیازات:
+  • سکه‌های فعلی: ${user.coins || 0}
+  • تعداد علاقمندی‌ها: ${user.favorites ? user.favorites.length : 0}
+  • کاربران مسدود شده: ${user.blockedUsers ? user.blockedUsers.length : 0}
+
+📈 وضعیت فعلی:
+  • آنلاین: ${user.isOnline ? '🟢 بله' : '🔴 خیر'}
+  • در چت: ${user.isChatting ? '💬 بله' : '🔴 خیر'}
+  • آخرین فعالیت: ${user.lastSeen.toLocaleString('fa-IR')}
+
+🏆 رتبه شما: ${getRankByChats(totalChats)}
+      `;
+      
+      ctx.reply(stats);
+      
+    } catch (error) {
+      console.error('Error getting user stats:', error);
+      ctx.reply('⚠️ خطایی در دریافت آمار رخ داد.');
+    }
+  });
+  
+  // معرفی ربات
+  bot.hears('📢 معرفی ربات', async (ctx) => {
+    const userId = ctx.from.id;
+    const user = await User.findOne({ userId: userId });
+    
+    const referralLink = `https://t.me/${ctx.botInfo.username}?start=ref${userId}`;
+    
+    const referralText = `
+🤖 ربات چت ناشناس فارسی
+
+🌟 ویژگی‌های منحصر به فرد:
+✅ چت کاملاً ناشناس و امن
+✅ یافتن افراد بر اساس موقعیت
+✅ جستجوی هوشمند کاربران
+✅ رابط کاربری فارسی و ساده
+✅ پشتیبانی از انواع فایل
+
+🎁 با معرفی به دوستان سکه بگیرید!
+
+🔗 لینک معرفی شما:
+${referralLink}
+
+📊 تعداد معرفی‌های شما: ${user.referrals || 0}
+🪙 سکه‌های کسب شده: ${(user.referrals || 0) * 10}
+
+💡 برای هر معرفی موفق ۱۰ سکه دریافت کنید!
+    `;
+    
+    ctx.reply(referralText, 
+      Markup.keyboard([
+        [Markup.button.url('🔗 اشتراک‌گذاری', `https://t.me/share/url?url=${encodeURIComponent(referralLink)}&text=${encodeURIComponent('ربات چت ناشناس فارسی - بیا چت کنیم!')}`)],
+        ['🔙 بازگشت به منوی اصلی']
+      ]).resize()
+    );
+  });
+};
+
+// تابع تعیین رتبه بر اساس تعداد چت
+function getRankByChats(totalChats) {
+  if (totalChats === 0) return '🥉 تازه کار';
+  if (totalChats < 10) return '🥈 مبتدی';
+  if (totalChats < 50) return '🥇 با تجربه';
+  if (totalChats < 100) return '⭐ حرفه‌ای';
+  if (totalChats < 200) return '⭐⭐ استاد';
+  if (totalChats < 500) return '⭐⭐⭐ قهرمان';
+  return '👑 افسانه‌ای';
+}
+
+// ======================
+// src/handlers/startHandler.js (اصلاح شده)
+// ======================
+
+const User = require('../models/User');
+const { mainMenuKeyboard } = require('../utils/keyboards');
+
+module.exports = (bot) => {
+  bot.start(async (ctx) => {
+    const userId = ctx.from.id;
+    const startPayload = ctx.startPayload;
+    
+    try {
+      let referrerId = null;
+      
+      // بررسی لینک معرفی
+      if (startPayload && startPayload.startsWith('ref')) {
+        referrerId = parseInt(startPayload.replace('ref', ''));
+        if (referrerId === userId) {
+          referrerId = null; // نمی‌توان خودش را معرفی کند
+        }
+      }
+      
+      // بررسی وجود کاربر
+      let user = await User.findOne({ userId: userId });
+      let isNewUser = false;
+      
+      if (!user) {
+        // کاربر جدید
+        isNewUser = true;
+        user = new User({
+          userId: userId,
+          username: ctx.from.username,
+          firstName: ctx.from.first_name,
+          lastName: ctx.from.last_name,
+          isOnline: true,
+          lastSeen: new Date(),
+          coins: 10 // سکه شروع
+        });
+        
+        // اگر معرفی شده، پاداش بده
+        if (referrerId) {
+          const referrer = await User.findOne({ userId: referrerId });
+          if (referrer) {
+            user.referredBy = referrerId;
+            
+            // پاداش به معرف
+            await User.findOneAndUpdate(
+              { userId: referrerId },
+              { 
+                $inc: { coins: 10, referrals: 1
